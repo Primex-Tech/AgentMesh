@@ -133,6 +133,10 @@ export type ConsumePreviewOptions = {
   currentConfig?: PaymentConfig;
 };
 
+/**
+ * Process-local preview store. A process restart or a second backend replica
+ * invalidates outstanding previews; callers must request a new preview.
+ */
 export class PaymentIntentStore {
   private readonly intents = new Map<string, StoredIntent>();
 
@@ -169,12 +173,10 @@ export class PaymentIntentStore {
   }
 
   cancelPreview(id: string): boolean {
+    const nowMs = this.now();
+    this.pruneExpired(nowMs);
     const record = this.intents.get(id);
     if (!record || record.consumed) return false;
-    if (this.now() >= record.expiresAtMs) {
-      this.intents.delete(id);
-      return false;
-    }
     return this.intents.delete(id);
   }
 
@@ -182,8 +184,10 @@ export class PaymentIntentStore {
     id: string,
     options: ConsumePreviewOptions = {}
   ): PaymentIntentBinding {
+    const nowMs = this.now();
     const record = this.intents.get(id);
     if (!record) {
+      this.pruneExpired(nowMs);
       throw new PaymentIntentError(
         "payment_intent_not_found",
         "Payment preview was not found. Request a new preview before confirming.",
@@ -197,8 +201,9 @@ export class PaymentIntentStore {
         409
       );
     }
-    if (this.now() >= record.expiresAtMs) {
+    if (nowMs >= record.expiresAtMs) {
       this.intents.delete(id);
+      this.pruneExpired(nowMs);
       throw new PaymentIntentError(
         "payment_intent_expired",
         "Payment preview expired. Review the current payment settings again.",
@@ -219,6 +224,7 @@ export class PaymentIntentStore {
       assertPaymentConfigMatches(record.preview, options.currentConfig);
     }
 
+    this.pruneExpired(nowMs);
     record.consumed = true;
     return {
       id: record.preview.id,

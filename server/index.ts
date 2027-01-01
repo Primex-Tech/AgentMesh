@@ -79,7 +79,34 @@ export function createBackendApp(overrides: BackendOverrides = {}) {
   const EXECUTOR = "execution-node";
   const app = express();
   app.use(express.json());
-  app.use((_req, res, next) => {
+  const paymentCorsOrigins = new Set(
+    (process.env.PAYMENT_CORS_ORIGINS ?? process.env.NEXT_PUBLIC_APP_URL ?? "")
+      .split(",")
+      .map((origin) => origin.trim())
+      .filter(Boolean)
+  );
+  app.use((req, res, next) => {
+    const origin = req.get("Origin");
+    const isPaymentRoute = req.path.startsWith("/payment-intents");
+    if (isPaymentRoute) {
+      // Payment previews expose destination and amount. Never allow a wildcard
+      // origin to read them; only explicitly configured browser origins may.
+      res.header("Vary", "Origin");
+      if (origin && paymentCorsOrigins.has(origin)) {
+        res.header("Access-Control-Allow-Origin", origin);
+      }
+      res.header(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Idempotency-Key, Last-Event-ID, X-Cancel-Token"
+      );
+      res.header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+      if (req.method === "OPTIONS") {
+        res.sendStatus(204);
+        return;
+      }
+      next();
+      return;
+    }
     res.header("Access-Control-Allow-Origin", "*");
     res.header(
       "Access-Control-Allow-Headers",
@@ -107,6 +134,8 @@ export function createBackendApp(overrides: BackendOverrides = {}) {
       return new StellarTestnetClient(settings.secret, config.horizonUrl);
     });
   const readPaymentConfigFn = overrides.readPaymentConfig ?? (() => readPaymentConfig());
+  // Previews are intentionally process-local: a restart or second replica
+  // invalidates them, and the caller must request a fresh preview.
   const intentStore = overrides.intentStore ?? new PaymentIntentStore();
   const readSettlementPauseFn = overrides.readSettlementPause ?? readSettlementPause;
   const hasLlmCredentials =

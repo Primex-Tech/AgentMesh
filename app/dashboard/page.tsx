@@ -1,7 +1,7 @@
 "use client";
 
 import { saveCancelToken } from "@/lib/tasks/cancel-token";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { motion } from "framer-motion";
@@ -117,6 +117,12 @@ export default function DashboardPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reviewPreview, setReviewPreview] = useState<PaymentIntentPreview | null>(null);
+  const [reviewDraft, setReviewDraft] = useState<{
+    title: string;
+    prompt: string;
+    category: TaskCategory;
+  } | null>(null);
+  const reviewDialogRef = useRef<HTMLDivElement>(null);
   const lastExample = useRef<TaskCreateInput | null>(null);
   const policy = resolveCategoryPolicy(category);
   const stages = describeCategoryStages(category);
@@ -150,6 +156,7 @@ export default function DashboardPage() {
     setPrompt(example.prompt);
     setError(null);
     setReviewPreview(null);
+    setReviewDraft(null);
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -157,6 +164,7 @@ export default function DashboardPage() {
     setError(null);
 
     if (category === "execution-request") {
+      const reviewedDraft = { title, prompt, category };
       setSubmitting(true);
       try {
         const res = await fetch("/api/payment-intents/preview", {
@@ -168,6 +176,7 @@ export default function DashboardPage() {
             data.message ?? data.error ?? "Unable to generate a payment preview."
           );
         }
+        setReviewDraft(reviewedDraft);
         setReviewPreview(data.preview as PaymentIntentPreview);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Unknown error");
@@ -213,15 +222,16 @@ export default function DashboardPage() {
   }
 
   async function handleConfirmReview() {
-    if (!reviewPreview) return;
+    if (!reviewPreview || !reviewDraft) return;
+    const reviewedPreview = reviewPreview;
     setError(null);
     setSubmitting(true);
     const body = JSON.stringify({
-      title,
-      prompt,
-      category,
-      intentId: reviewPreview.id,
-      intentDigest: reviewPreview.configDigest,
+      title: reviewDraft.title,
+      prompt: reviewDraft.prompt,
+      category: reviewDraft.category,
+      intentId: reviewedPreview.id,
+      intentDigest: reviewedPreview.configDigest,
     });
     const requestKey = requestKeyFor(body);
     try {
@@ -237,6 +247,7 @@ export default function DashboardPage() {
         const data = await res.json().catch(() => ({}));
         if (res.status === 409 || res.status === 410) {
           setReviewPreview(null);
+          setReviewDraft(null);
         }
         throw new Error(
           data.message ?? data.error ?? "The payment preview could not be confirmed."
@@ -245,6 +256,7 @@ export default function DashboardPage() {
       const { task, cancelToken } = await res.json();
       if (cancelToken) saveCancelToken(task.id, cancelToken);
       setReviewPreview(null);
+      setReviewDraft(null);
       const sync = openTaskSync();
       sync.announce(task.id, task.revision);
       sync.close();
@@ -256,10 +268,11 @@ export default function DashboardPage() {
     }
   }
 
-  async function handleCancelReview() {
+  const handleCancelReview = useCallback(async () => {
     if (!reviewPreview) return;
     const id = reviewPreview.id;
     setReviewPreview(null);
+    setReviewDraft(null);
     setError(null);
     try {
       await fetch(`/api/payment-intents/${encodeURIComponent(id)}`, {
@@ -268,7 +281,44 @@ export default function DashboardPage() {
     } catch {
       // Dismissing the preview is enough to cancel; revocation is best effort.
     }
-  }
+  }, [reviewPreview]);
+
+  useEffect(() => {
+    if (!reviewPreview) return;
+    const dialog = reviewDialogRef.current;
+    if (!dialog) return;
+    dialog.focus();
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        void handleCancelReview();
+        return;
+      }
+      if (event.key !== "Tab" || !dialog) return;
+      const focusable = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      );
+      if (focusable.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [handleCancelReview, reviewPreview]);
   async function handleSaveDraft() {
     setDraftError(null);
     try {
@@ -670,10 +720,12 @@ export default function DashboardPage() {
       {reviewPreview && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
           <div
+            ref={reviewDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-labelledby="payment-review-title"
-            className="w-full max-w-lg rounded-xl border border-border bg-card p-6 shadow-2xl"
+            className="w-full max-w-lg rounded-xl border border-border bg-card p-6 shadow-2xl focus:outline-none"
           >
             <div className="flex items-start gap-3">
               <div className="rounded-lg border border-stellar/40 bg-stellar-soft p-2">
